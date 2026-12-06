@@ -15,8 +15,8 @@ DATE_RE = re.compile(r'(\d{1,2})\s*/\s*(\d{1,2})\s*[（(]\s*([月火水木金土
 TIME_RE = re.compile(r'\d{1,2}:\d{2}\s*(?:[~〜～\-ー,，]+\s*\d{1,2}:\d{2})?')
 CATEGORY_WORDS = ["クラブチーム", "スクール", "出張", "MTG", "会議"]
 SKIP_CATEGORIES = ["出張", "MTG", "会議"]          # チームのスケジュールには出さない
-CANCEL_WORDS = ["キャンセル", "中止"]              # 含まれていたら「出さない」
-CANCEL_EXACT = ["無", "無し", "なし", "ナシ"]
+CANCEL_WORDS = ["キャンセル", "中止"]              # 「中止」として出力する
+CANCEL_EXACT = ["無", "無し", "なし", "ナシ"]       # もともと予定なし → 出さない
 CHECK_WORDS = ["仮", "時間確認", "未定", "要確認", "連絡待ち"]  # 出すけど要確認
 DEFAULT_STRIP = "TAT, キヅバス, フォースクラブ"
 CLASS_COLS = ["U10", "U12/15", "ステップアップ", "エリート"]
@@ -58,15 +58,29 @@ def classify(*texts):
 
 
 def judge_status(status_text):
-    """状態欄から (出力するか, 要確認か) を返す"""
+    """状態欄から (出力するか, 要確認か, 中止か) を返す"""
     s = (status_text or "").strip()
     if not s:
-        return True, False
-    if s in CANCEL_EXACT or any(w in s for w in CANCEL_WORDS):
-        return False, False
+        return True, False, False
+    if s in CANCEL_EXACT:
+        return False, False, False
+    if any(w in s for w in CANCEL_WORDS):
+        return True, s.startswith("要"), True   # 「要キャンセル」はまだ連絡前なので要確認
     if any(w in s for w in CHECK_WORDS):
-        return True, True
-    return True, False
+        return True, True, False
+    return True, False, False
+
+
+def cancel_reason(status_text):
+    """状態欄から、保護者向けの中止理由を作る（内部向けの書き方はそのまま出さない）"""
+    s = status_text or ""
+    if "台風" in s:
+        return "台風の影響により"
+    if any(w in s for w in ["雨", "雪", "天候", "天気", "警報"]):
+        return "天候不良のため"
+    if any(w in s for w in ["施設", "体育館", "会場"]):
+        return "施設の都合により"
+    return ""
 
 
 def strip_location(loc, strip_words):
@@ -77,7 +91,7 @@ def strip_location(loc, strip_words):
 
 
 def make_event(dates, category, status, title, location, time_str, memo, strip_words):
-    output, check = judge_status(status)
+    output, check, cancelled = judge_status(status)
     classes = classify(title)
     title = re.sub(r'U\s+(?=\d)', 'U', (title or "").strip())  # 「U 12」→「U12」
     time_str = re.sub(r'\s*\n\s*', ' / ', (time_str or "").strip()).replace('　', ' ')
@@ -88,7 +102,12 @@ def make_event(dates, category, status, title, location, time_str, memo, strip_w
         notes.append(status)
     if memo:
         notes.append(memo)
-    if output:
+    if output and cancelled:
+        if not any(classes.values()):
+            notes.append("⚠️振り分け先なし")
+        if check:
+            notes.append("⚠️要確認")
+    elif output:
         if not any(classes.values()):
             notes.append("⚠️振り分け先なし")
         if not time_str:
@@ -103,6 +122,8 @@ def make_event(dates, category, status, title, location, time_str, memo, strip_w
             notes.append("⚠️要確認")
     return {
         "出力": output,
+        "中止": cancelled,
+        "中止理由": cancel_reason(status) if cancelled else "",
         "日付": format_date(dates),
         "タイトル": title,
         "場所": location,
@@ -154,7 +175,7 @@ def parse_rows(rows, strip_words, month=None):
         after = cells[idx + 1:] + [""] * 4
         category = next((c for c in before if c in CATEGORY_WORDS), "")
         others = [c for c in before if c and c not in CATEGORY_WORDS]
-        status = next((c for c in others if judge_status(c) != (True, False)), "")
+        status = next((c for c in others if judge_status(c) != (True, False, False)), "")
         memo = " ".join(c for c in others if c != status)
         title, location, time_str = after[0], after[1], after[2]
         if category in SKIP_CATEGORIES:
@@ -294,9 +315,22 @@ def generate_output(key, evs, year, month, greeting=DEFAULT_GREETING, closing=DE
         lines += [fill(greeting.strip(), label, year, month), ""]
     if not evs:
         lines += [f"{month}月の予定は現在ありません。", ""]
+    # 同じ日・同じ内容の予定が別の会場で組まれている中止分（会場変更）は出さない
+    def same_key(ev):
+        return (ev['日付'], re.sub(r'\s', '', str(ev['タイトル'])).upper())
+    active = {same_key(ev) for ev in evs if not ev.get('中止')}
+    evs = [ev for ev in evs if not (ev.get('中止') and same_key(ev) in active)]
     for ev in evs:
-        lines.append(f"■{polite_date(ev['日付'])}")
         title = ev['タイトル']
+        if ev.get('中止'):
+            lines.append(f"■{polite_date(ev['日付'])}【中止】")
+            if title and title != CLASS_TITLE_WORDS.get(key):
+                lines.append(f"内容：{title}")
+            reason = str(ev.get('中止理由') or "").strip()
+            lines.append(f"※こちらの日程は{reason}中止となりました。ご迷惑をおかけしますが、よろしくお願いいたします。")
+            lines.append("")
+            continue
+        lines.append(f"■{polite_date(ev['日付'])}")
         if title and title != CLASS_TITLE_WORDS.get(key):
             lines.append(f"内容：{title}")
         lines.append(f"時間：{polite_time(ev['時間']) or '未定（決まり次第ご連絡いたします）'}")
@@ -322,7 +356,8 @@ with st.expander("使い方・ルール"):
     st.markdown(
         "- **スプレッドシートから読み込む**：年と月を選んで「読み込んで生成」を押すだけ（シートの最新の内容を読みます）\n"
         "- **テキストを貼り付ける**：シートの行をコピーして貼り付け（A列〜H列どこからでもOK）。LINEなどの文章でも読めます\n"
-        "- **無・無し・キャンセル・中止・要キャンセル**の行は出力しません（下の表で☑を入れれば出せます）\n"
+        "- **キャンセル・中止**の行は「【中止】」として出力します（要キャンセルは⚠️要確認付き）\n"
+        "- **無・無し**の行（もともと予定なし）は出力しません（下の表で☑を入れれば出せます）\n"
         "- **仮・時間確認・未定**などは出力しますが「⚠️要確認」が付きます\n"
         "- **出張・MTG**の行はチーム予定に出さないので除外します\n"
         "- 振り分け結果は表で直接直せます（クラスの☑、タイトル・場所・時間の書き換え、行の追加）\n"
@@ -426,10 +461,13 @@ if "events" in st.session_state:
         hide_index=True,
         num_rows="dynamic",
         width="stretch",
-        column_order=["出力", "日付", *CLASS_COLS, "タイトル", "場所", "時間", "メモ", "区分"],
+        column_order=["出力", "中止", "日付", *CLASS_COLS, "タイトル", "場所", "時間", "中止理由", "メモ", "区分"],
         column_config={
             "出力": st.column_config.CheckboxColumn("出力", width="small", default=True),
+            "中止": st.column_config.CheckboxColumn("中止", width="small", default=False,
+                                                  help="☑すると「中止」として出力します"),
             "日付": st.column_config.TextColumn("日付", help="例：12/6（土）"),
+            "中止理由": st.column_config.TextColumn("中止理由", help="例：施設の都合により／天候不良のため（空なら理由なし）"),
             "U10": st.column_config.CheckboxColumn("U10", width="small", default=False),
             "U12/15": st.column_config.CheckboxColumn("U12/15", width="small", default=False),
             "ステップアップ": st.column_config.CheckboxColumn("ステップ", width="small", default=False),
