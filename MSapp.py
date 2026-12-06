@@ -1,6 +1,7 @@
 import csv
 import io
 import re
+import urllib.request
 from collections import Counter
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
@@ -21,12 +22,6 @@ DEFAULT_STRIP = "TAT, キヅバス, フォースクラブ"
 CLASS_COLS = ["U10", "U12/15", "ステップアップ", "エリート"]
 
 HANKAKU_DIGITS = str.maketrans('０１２３４５６７８９／：', '0123456789/:')
-
-
-def to_zenkaku(text):
-    """半角数字や記号を全角に変換する"""
-    zenkaku_table = str.maketrans('0123456789/:~-〜()', '０１２３４５６７８９／：〜〜〜（）')
-    return text.translate(zenkaku_table)
 
 
 def now_jst():
@@ -85,7 +80,8 @@ def make_event(dates, category, status, title, location, time_str, memo, strip_w
     output, check = judge_status(status)
     classes = classify(title)
     title = re.sub(r'U\s+(?=\d)', 'U', (title or "").strip())  # 「U 12」→「U12」
-    time_str = (time_str or "").strip().replace(' ', '')
+    time_str = re.sub(r'\s*\n\s*', ' / ', (time_str or "").strip()).replace('　', ' ')
+    time_str = re.sub(r'(?<=\d)\s+|\s+(?=\d)', '', time_str)
     location = strip_location(location, strip_words)
     notes = []
     if status:
@@ -120,13 +116,40 @@ def make_event(dates, category, status, title, location, time_str, memo, strip_w
 
 def parse_sheet_rows(text, strip_words):
     """スプレッドシートからコピーした（タブ区切りの）テキストを解析"""
+    return parse_rows(csv.reader(io.StringIO(text), delimiter="\t"), strip_words)
+
+
+def sheet_csv_url(url):
+    """スプレッドシートのURLから、そのタブのCSV書き出しURLを作る"""
+    m = re.search(r'/spreadsheets/d/([A-Za-z0-9_-]+)', url or "")
+    if not m:
+        return None
+    gid = re.search(r'[#&?]gid=(\d+)', url)
+    return (f"https://docs.google.com/spreadsheets/d/{m.group(1)}/export?format=csv"
+            + (f"&gid={gid.group(1)}" if gid else ""))
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_sheet_csv(csv_url):
+    req = urllib.request.Request(csv_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as res:
+        body = res.read().decode("utf-8")
+    if body.lstrip().lower().startswith("<!doctype html") or body.lstrip().startswith("<html"):
+        raise PermissionError("スプレッドシートが「リンクを知っている全員」に共有されていないため読み込めません。")
+    return body
+
+
+def parse_rows(rows, strip_words, month=None):
+    """行（セルのリスト）の並びを解析。month を指定するとその月の行だけ"""
     events, skipped = [], []
-    for row in csv.reader(io.StringIO(text), delimiter="\t"):
+    for row in rows:
         cells = [c.strip() for c in row]
         idx = next((i for i, c in enumerate(cells) if find_dates(c)), None)
         if idx is None:
             continue
         dates = find_dates(cells[idx])
+        if month is not None and all(m != month for m, _, _ in dates):
+            continue
         before = cells[:idx]
         after = cells[idx + 1:] + [""] * 4
         category = next((c for c in before if c in CATEGORY_WORDS), "")
@@ -220,56 +243,68 @@ def check_weekdays(events, target_year, target_month):
     return list(dict.fromkeys(problems))
 
 
-# ===== 出力フォーマット =====
-def generate_u12_15_output(evs, year, month):
-    m = to_zenkaku(str(month))
-    output = [f"【{year}年{m}月 U12,15クラブチーム予定表】\n⚠️試合等のスケジュール変更があった場合、\nアナウンスしますので、ご確認よろしくお願い致します🙇\n"]
-    for ev in evs:
-        output.append(to_zenkaku(ev['日付']))
-        output.append(to_zenkaku(ev['タイトル']))
-        if ev['時間']: output.append(to_zenkaku(ev['時間']))
-        if ev['場所']: output.append(ev['場所'])
-        output.append("")
-    return "\n".join(output)
-
-
-def generate_u10_output(evs, year, month):
-    output = [f"【T's Factory U10 クラブチーム】\n{year}年{month}月予定\n⚠️試合などが入った場合ノートで詳細アナウンス致します。\n"]
-    for ev in evs:
-        output.append(f"{ev['日付']} {ev['タイトル']}")
-        if ev['場所']: output.append(ev['場所'])
-        if ev['時間']: output.append(ev['時間'].replace('~', '-').replace('〜', '-'))
-        output.append("")
-    return "\n".join(output)
-
-
-def generate_step_up_output(evs, year, month):
-    output = [f"【{year}年{month}月スケジュール】\n\n■ステップアップ"]
-    for ev in evs:
-        output.append(f"{ev['日付']} ステップアップ")
-        if ev['場所']: output.append(ev['場所'])
-        if ev['時間']: output.append(ev['時間'].replace('~', '-').replace('〜', '-'))
-        output.append("")
-    return "\n".join(output)
-
-
-def generate_elite_output(evs, year, month):
-    m = to_zenkaku(str(month))
-    output = [f"【{year}年{m}月エリートクラス】\nT's Factory\nエリートクラスの皆様\n日頃よりお世話になっております。\n{m}月のスケジュールご確認お願い致します。\n"]
-    for ev in evs:
-        output.append(to_zenkaku(ev['日付']))
-        if ev['時間']: output.append(to_zenkaku(ev['時間']))
-        if ev['場所']: output.append(ev['場所'])
-        output.append("")
-    return "\n".join(output)
-
-
-GENERATORS = {
-    "U12/15": generate_u12_15_output,
-    "U10": generate_u10_output,
-    "ステップアップ": generate_step_up_output,
-    "エリート": generate_elite_output,
+# ===== 出力フォーマット（全クラス共通の丁寧な形） =====
+CLASS_LABELS = {
+    "U12/15": "U12・U15クラブチーム",
+    "U10": "U10クラブチーム",
+    "ステップアップ": "ステップアップクラス",
+    "エリート": "エリートクラス",
 }
+CLASS_TITLE_WORDS = {"ステップアップ": "ステップアップ", "エリート": "エリート"}
+
+DEFAULT_GREETING = (
+    "{クラス}の皆様\n"
+    "いつもT's Factoryの活動にご理解・ご協力いただき、誠にありがとうございます。\n"
+    "{月}月のスケジュールをお知らせいたします。ご確認のほど、よろしくお願いいたします。"
+)
+DEFAULT_CLOSING = (
+    "※試合などの予定が入った場合や、日程・会場に変更がある場合は、改めてご連絡いたします。\n"
+    "引き続きどうぞよろしくお願いいたします。"
+)
+
+
+def polite_date(date_text):
+    """12/14（月） → 12月14日（月）、2日間なら 12月26日（土）〜27日（日）"""
+    dates = find_dates(date_text)
+    if not dates:
+        return date_text
+    m0, d0, w0 = dates[0]
+    text = f"{m0}月{d0}日（{w0}）"
+    if len(dates) > 1:
+        m1, d1, w1 = dates[-1]
+        text += f"〜{d1}日（{w1}）" if m1 == m0 else f"〜{m1}月{d1}日（{w1}）"
+    return text
+
+
+def polite_time(t):
+    t = (t or "").translate(HANKAKU_DIGITS)
+    t = re.sub(r'\s*[~〜～\-－ー]\s*(?=\d)', '〜', t)
+    t = re.sub(r'(?<=\d)\s*[,，、]\s*(?=\d)', '／', t)
+    return t
+
+
+def fill(template, label, year, month):
+    return template.replace("{クラス}", label).replace("{年}", str(year)).replace("{月}", str(month))
+
+
+def generate_output(key, evs, year, month, greeting=DEFAULT_GREETING, closing=DEFAULT_CLOSING):
+    label = CLASS_LABELS[key]
+    lines = [f"【T's Factory {label}】", f"{year}年{month}月 スケジュールのお知らせ", ""]
+    if greeting.strip():
+        lines += [fill(greeting.strip(), label, year, month), ""]
+    if not evs:
+        lines += [f"{month}月の予定は現在ありません。", ""]
+    for ev in evs:
+        lines.append(f"■{polite_date(ev['日付'])}")
+        title = ev['タイトル']
+        if title and title != CLASS_TITLE_WORDS.get(key):
+            lines.append(f"内容：{title}")
+        lines.append(f"時間：{polite_time(ev['時間']) or '未定（決まり次第ご連絡いたします）'}")
+        lines.append(f"場所：{ev['場所'] or '未定（決まり次第ご連絡いたします）'}")
+        lines.append("")
+    if closing.strip():
+        lines.append(fill(closing.strip(), label, year, month))
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def first_month(date_text):
@@ -281,11 +316,12 @@ def first_month(date_text):
 st.set_page_config(page_title="スケジュール自動振り分けツール", layout="centered")
 
 st.title("🏀 月間スケジュール自動振り分けツール")
-st.markdown("スプレッドシートの行をそのままコピーして貼り付けると、各クラスのフォーマットに自動で振り分けます。")
+st.markdown("T's Factoryの練習スケジュールから、クラスごとのお知らせ文を自動で作ります。")
 
 with st.expander("使い方・ルール"):
     st.markdown(
-        "- スプレッドシートの**A列〜H列の行をまとめて範囲選択 → コピー → 貼り付け**。列の位置は自動で見つけます\n"
+        "- **スプレッドシートから読み込む**：年と月を選んで「読み込んで生成」を押すだけ（シートの最新の内容を読みます）\n"
+        "- **テキストを貼り付ける**：シートの行をコピーして貼り付け（A列〜H列どこからでもOK）。LINEなどの文章でも読めます\n"
         "- **無・無し・キャンセル・中止・要キャンセル**の行は出力しません（下の表で☑を入れれば出せます）\n"
         "- **仮・時間確認・未定**などは出力しますが「⚠️要確認」が付きます\n"
         "- **出張・MTG**の行はチーム予定に出さないので除外します\n"
@@ -293,32 +329,79 @@ with st.expander("使い方・ルール"):
         "- 出力欄の右上のアイコンでコピーできます"
     )
 
+
+def secret_sheet_url():
+    try:
+        return st.secrets.get("sheet_url", "")
+    except Exception:
+        return ""
+
+
 with st.sidebar:
     st.header("設定")
+    sheet_url = st.text_input(
+        "スプレッドシートのURL", secret_sheet_url(),
+        help="練習スケジュールのタブを開いた状態のURL（#gid=… まで）を貼ってください。"
+             "毎回入れるのが面倒なら、Streamlitの Settings → Secrets に sheet_url = \"URL\" と登録すると最初から入ります。")
     strip_text = st.text_input("場所から消すカッコ書き（カンマ区切り）", DEFAULT_STRIP,
                                help="例：TAT を入れると「中野区立鷺の杜小学校（TAT）」→「中野区立鷺の杜小学校」")
     strip_words = [w.strip() for w in re.split(r'[,、，]', strip_text) if w.strip()]
+    with st.expander("お知らせ文（あいさつ・結び）の編集"):
+        st.caption("{クラス} {年} {月} は自動で置き換わります。空にするとその部分は出しません。")
+        greeting = st.text_area("あいさつ", DEFAULT_GREETING, height=150)
+        closing = st.text_area("結び", DEFAULT_CLOSING, height=120)
 
-raw_input_text = st.text_area("ここにテキストを貼り付けてください：", height=200,
-                              placeholder="スプレッドシートの行をコピーして貼り付け")
 
-if st.button("スケジュールを生成する", type="primary"):
-    if raw_input_text.strip() == "":
-        st.warning("テキストが入力されていません。")
-    else:
-        if "\t" in raw_input_text:
-            events, skipped = parse_sheet_rows(raw_input_text, strip_words)
+def set_result(events, skipped, year, month):
+    st.session_state["events"] = events
+    st.session_state["skipped"] = skipped
+    st.session_state["editor_ver"] = st.session_state.get("editor_ver", 0) + 1
+    st.session_state["target_month"] = month
+    st.session_state["target_year"] = year
+
+
+today = now_jst()
+next_year, next_month = (today.year + 1, 1) if today.month == 12 else (today.year, today.month + 1)
+
+mode = st.radio("読み込み方法", ["スプレッドシートから読み込む", "テキストを貼り付ける"], horizontal=True)
+
+if mode == "スプレッドシートから読み込む":
+    c1, c2 = st.columns(2)
+    pick_year = c1.number_input("年", min_value=2020, max_value=2100, step=1, value=next_year, key="pick_year")
+    pick_month = c2.selectbox("月", list(range(1, 13)), index=next_month - 1, key="pick_month",
+                              format_func=lambda m: f"{m}月")
+    if st.button("読み込んで生成", type="primary"):
+        csv_url = sheet_csv_url(sheet_url)
+        if not csv_url:
+            st.warning("左の「設定」にスプレッドシートのURLを入れてください。")
         else:
-            events, skipped = parse_freeform(raw_input_text, strip_words)
-        if not events:
-            st.error("日付（例：12/6（土））が見つかりませんでした。貼り付けた内容を確認してください。")
+            try:
+                with st.spinner("スプレッドシートを読み込み中…"):
+                    body = fetch_sheet_csv(csv_url)
+                events, skipped = parse_rows(csv.reader(io.StringIO(body)), strip_words, month=int(pick_month))
+            except Exception as e:
+                st.error(f"読み込めませんでした：{e}")
+            else:
+                if not events:
+                    st.error(f"{pick_month}月の予定が見つかりませんでした。URLのタブ（年度）が合っているか確認してください。")
+                else:
+                    set_result(events, skipped, int(pick_year), int(pick_month))
+else:
+    raw_input_text = st.text_area("ここにテキストを貼り付けてください：", height=200,
+                                  placeholder="スプレッドシートの行をコピーして貼り付け")
+    if st.button("スケジュールを生成する", type="primary"):
+        if raw_input_text.strip() == "":
+            st.warning("テキストが入力されていません。")
         else:
-            st.session_state["events"] = events
-            st.session_state["skipped"] = skipped
-            st.session_state["editor_ver"] = st.session_state.get("editor_ver", 0) + 1
-            month = infer_month(events)
-            st.session_state["target_month"] = month
-            st.session_state["target_year"] = infer_year(month)
+            if "\t" in raw_input_text:
+                events, skipped = parse_sheet_rows(raw_input_text, strip_words)
+            else:
+                events, skipped = parse_freeform(raw_input_text, strip_words)
+            if not events:
+                st.error("日付（例：12/6（土））が見つかりませんでした。貼り付けた内容を確認してください。")
+            else:
+                month = infer_month(events)
+                set_result(events, skipped, infer_year(month), month)
 
 if "events" in st.session_state:
     events = st.session_state["events"]
@@ -380,7 +463,8 @@ if "events" in st.session_state:
             evs = [r for r in rows if r.get(key)]
             if not evs:
                 st.caption("該当する予定はありません。")
-            st.code(GENERATORS[key](evs, int(target_year), int(target_month)), language=None, wrap_lines=True)
+            st.code(generate_output(key, evs, int(target_year), int(target_month), greeting, closing),
+                    language=None, wrap_lines=True)
 
     if st.session_state.get("skipped"):
         with st.expander(f"除外した行（出張・MTGなど {len(st.session_state['skipped'])}件）"):
